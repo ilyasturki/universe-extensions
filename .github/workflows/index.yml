@@ -10,7 +10,7 @@ concurrency:
   group: index-${{ github.ref }}
 jobs:
   index:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v7
       - name: Check out Universe's shipped modules and sources
