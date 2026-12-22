@@ -41,6 +41,9 @@ ID = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 SHA256 = re.compile(r"^[0-9a-fA-F]{64}$")
 MAX_ARCHIVE = 50_000_000
 MAX_UNPACKED = 500_000_000
+MAX_FILES = 20_000
+# The longest each text shown to a player may be.
+LENGTHS = {"name": 60, "description": 300, "author": 60, "license": 60, "version": 40}
 # GitHub drops a step summary over 1 MiB.
 MAX_PAGE = 900_000
 
@@ -61,6 +64,18 @@ Files = dict[tuple[str, ...], Member]
 def shown(text: str) -> str:
     """Untrusted text made safe to print: no newline, control or bidirectional character survives."""
     return "".join(c if c.isprintable() or c == "\t" else c.encode("unicode_escape").decode() for c in text)
+
+
+def text_problems(field: str, text: str) -> list[str]:
+    """What keeps `text` from being shown to a player as one plain line."""
+    found = []
+    if shown(text) != text or "\t" in text:
+        found.append(f"{field} holds a line break, a control or an invisible character")
+    if "<" in text or ">" in text:
+        found.append(f"{field} holds < or >")
+    if len(text) > LENGTHS.get(field, 2000):
+        found.append(f"{field} is over {LENGTHS.get(field, 2000)} characters")
+    return found
 
 
 def shipped_ids(universe: Path) -> dict[str, str]:
@@ -123,6 +138,8 @@ def members(body: bytes) -> Files:
             raise Bad(f"the archive holds a path leading outside it: {name}")
         if parts:
             found[parts] = member
+            if len(found) > MAX_FILES:
+                raise Bad(f"the archive holds over {MAX_FILES} files")
 
     if body[:4] == b"PK\x03\x04":
         with zipfile.ZipFile(io.BytesIO(body)) as z:
@@ -156,6 +173,17 @@ def members(body: bytes) -> Files:
 
 def is_file(files: Files, *parts: str) -> bool:
     return parts in files and files[parts].type in ("file", "exec")
+
+
+def leads_outside(parts: tuple[str, ...], target: str) -> bool:
+    if target.startswith("/"):
+        return True
+    depth = len(parts) - 1
+    for step in PurePosixPath(target).parts:
+        depth += -1 if step == ".." else 1
+        if depth < 0:
+            return True
+    return False
 
 
 def kinds_at(files: Files) -> list[str]:
@@ -214,6 +242,9 @@ def check(path: Path, shipped: dict[str, str], removed: list[dict], allow_local:
     problems += [f"{f} is not a field of an entry" for f in sorted(set(entry) - {*REQUIRED, *OPTIONAL})]
     if problems:
         raise Bad("; ".join(problems))
+    problems += [p for f in fields for p in text_problems(f, entry[f])]
+    if any("YOU/REPO" in entry[f] for f in fields):
+        problems.append("YOU/REPO still stands for your repository")
     if not ID.match(entry["id"]):
         problems.append(f"id {entry['id']!r} is not lowercase letters, digits, - and _")
     if entry["id"] != path.stem:
@@ -237,9 +268,19 @@ def check(path: Path, shipped: dict[str, str], removed: list[dict], allow_local:
         problems.append(f"the entry is a {entry['kind']}, the archive holds a {kind}")
     if held.get("id") != entry["id"]:
         problems.append(f"the archive's {kind}.toml has id {held.get('id')!r}, not {entry['id']}")
+    if held.get("name") != entry["name"]:
+        problems.append(f"the archive's {kind}.toml has name {held.get('name')!r}, not {entry['name']!r}")
+    problems += [
+        f"{'/'.join(parts)} links outside the extension: {m.target}"
+        for parts, m in sorted(files.items())
+        if m.type == "link" and leads_outside(parts, m.target)
+    ]
+    problems += [f"{'/'.join(parts)} is a special file" for parts, m in sorted(files.items()) if m.type == "other"]
     version, api = held.get("version"), held.get("api")
     if not isinstance(version, str) or not version.strip():
         problems.append(f"the archive's {kind}.toml has no version")
+    else:
+        problems += text_problems("version", version)
     if type(api) is not int:
         problems.append(f"the archive's {kind}.toml has no api number")
     elif api not in APIS:

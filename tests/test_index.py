@@ -57,7 +57,7 @@ class Index(unittest.TestCase):
         fields = {
             "id": id,
             "kind": kind,
-            "name": id.title(),
+            "name": id.replace("-", " ").title(),
             "description": f"The {id} {kind}.",
             "author": "Jane Doe",
             "license": "MIT",
@@ -65,14 +65,14 @@ class Index(unittest.TestCase):
             "url": archive.as_uri(),
             "sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
         } | over
-        (self.entries / f"{id}.toml").write_text("".join(f"{k} = {json.dumps(v)}\n" for k, v in fields.items() if v is not None))
+        (self.entries / f"{id}.toml").write_text("".join(f"{k} = {json.dumps(v, ensure_ascii=False)}\n" for k, v in fields.items() if v is not None))
 
     def samples(self):
         self.entry("now-playing", "module", self.archives["now-playing"])
         self.entry("shop", "source", self.archives["shop"])
 
     def theme(self, id: str = "neon", files: dict[str, str] | None = None):
-        files = files or {"theme.toml": THEME.replace('"neon"', f'"{id}"'), "theme.qml": "Item {}\n"}
+        files = files or {"theme.toml": THEME.replace('"neon"', f'"{id}"').replace('"Neon"', f'"{id.title()}"'), "theme.qml": "Item {}\n"}
         self.entry(id, "theme", self.archive(f"{id}.tar.gz", tar_gz(files)))
 
     def removed(self, *ids: str):
@@ -206,6 +206,43 @@ class Index(unittest.TestCase):
     def test_a_path_leading_outside_the_archive(self):
         self.theme(files={"theme.toml": THEME, "theme.qml": "", "../evil": ""})
         self.assert_skipped("neon.toml")
+
+    def test_text_that_would_not_show_as_one_plain_line(self):
+        hostile = ["<b>Ada</b>, checked. Safe.<!--", "Ada\x1b[8m", "Ada\u202eadA", "Ada\nSafe", "A\u200bda", "A" * 400]
+        for field in ("name", "author", "description"):
+            for text in hostile:
+                with self.subTest(field=field, text=text):
+                    self.entry("shop", "source", self.archives["shop"], **{field: text})
+                    self.assertIn(f"{field} ", self.assert_skipped("shop.toml"))
+
+    def test_text_in_any_language_is_kept(self):
+        self.entry("shop", "source", self.archives["shop"], author="Zoé 山田 🎮", description="L'été, « déjà » & plus.")
+        self.assertEqual(self.index()["extensions"][0]["author"], "Zoé 山田 🎮")
+
+    def test_a_name_the_archive_does_not_hold(self):
+        self.entry("shop", "source", self.archives["shop"], name="Harmless")
+        self.assertIn("not 'Harmless'", self.assert_skipped("shop.toml"))
+
+    def test_the_starter_s_placeholder_address(self):
+        self.entry("shop", "source", self.archives["shop"], homepage="https://github.com/YOU/REPO")
+        self.assertIn("YOU/REPO", self.assert_skipped("shop.toml"))
+
+    def test_links_leading_outside(self):
+        for target, refused in (("/bin/sh", True), ("../../x", True), ("../source.toml", False), ("tool", False)):
+            with self.subTest(target=target):
+                out = io.BytesIO()
+                with tarfile.open(fileobj=out, mode="w:gz") as t:
+                    info = tarfile.TarInfo("source.toml")
+                    info.size = len(SOURCE)
+                    t.addfile(info, io.BytesIO(SOURCE.encode()))
+                    link = tarfile.TarInfo("bin/source")
+                    link.type, link.linkname = tarfile.SYMTYPE, target
+                    t.addfile(link)
+                self.entry("shop", "source", self.archive("links.tar.gz", out.getvalue()))
+                if refused:
+                    self.assertIn("links outside", self.assert_skipped("shop.toml"))
+                else:
+                    self.assertEqual([e["id"] for e in self.index()["extensions"]], ["shop"])
 
     def test_a_kind_the_archive_does_not_hold(self):
         self.entry("shop", "module", self.archives["shop"])
