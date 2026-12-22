@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tarfile
 import tomllib
+import unicodedata
 import urllib.error
 import urllib.request
 import zipfile
@@ -44,6 +45,18 @@ MAX_UNPACKED = 500_000_000
 MAX_FILES = 20_000
 # The longest each text shown to a player may be.
 LENGTHS = {"name": 60, "description": 300, "author": 60, "license": 60, "version": 40}
+# Characters that pass for a Latin letter, in capitals or not. I, l and 1 are one letter to the eye.
+LOOKALIKES = {
+    ord(c): latin
+    for latin, others in {
+        "a": "аα", "b": "вβ", "c": "сϲ", "d": "ԁ", "e": "еε", "g": "ց", "h": "нһη", "j": "ј", "k": "кκ", "l": "i1ıłіιӏ", "m": "мμ",
+        "n": "νոռ", "o": "0оοօø", "p": "рρ", "q": "ԛզ", "s": "ѕ", "t": "тτ", "u": "սυ", "w": "ԝω", "x": "хχ", "y": "уүγ", "z": "ζ",
+    }.items()
+    for c in others
+}  # fmt: skip
+ALPHABETS = ("LATIN", "CYRILLIC", "GREEK", "ARMENIAN", "CHEROKEE")
+# Under this many letters, one letter apart is another word.
+SHORTEST_NEAR = 4
 # GitHub drops a step summary over 1 MiB.
 MAX_PAGE = 900_000
 
@@ -88,6 +101,62 @@ def shipped_ids(universe: Path) -> dict[str, str]:
         for manifest_file in sorted(root.glob(f"*/{kind}.toml")):
             ids[tomllib.loads(manifest_file.read_text())["id"]] = kind
     return ids
+
+
+def skeleton(name: str) -> str:
+    """The letters and digits of `name` as the eye reads them: two names with one skeleton look the same."""
+    plain = "".join(c for c in unicodedata.normalize("NFKD", unicodedata.normalize("NFKC", name).lower()) if not unicodedata.combining(c))
+    return "".join(c for c in plain.translate(LOOKALIKES).replace("rn", "m").replace("vv", "w") if c.isalnum())
+
+
+def one_apart(a: str, b: str) -> bool:
+    """One letter added, dropped or replaced, or two neighbours swapped."""
+    if len(a) > len(b):
+        a, b = b, a
+    at = next((i for i, (x, y) in enumerate(zip(a, b, strict=False)) if x != y), len(a))
+    return a[at:] == b[at + 1 :] or a[at + 1 :] == b[at + 1 :] or (a[at : at + 2] == b[at : at + 2][::-1] and a[at + 2 :] == b[at + 2 :])
+
+
+def mixed_words(name: str) -> list[str]:
+    """The words of `name` written in more than one alphabet."""
+    found = []
+    for word in re.findall(r"\w+", name):
+        used = {unicodedata.name(c, "").split(" ")[0] for c in word if c.isalpha()}
+        if len(used.intersection(ALPHABETS)) > 1:
+            found.append(word)
+    return found
+
+
+def taken_names(universe: Path, entries: Path, but: Path) -> dict[str, str]:
+    """The names and ids a player already knows, each with whose it is; `but` is the entry under review."""
+    taken = {"Universe": "Universe itself"} | {i: f"{i}, a look of Universe" for i in BUILTIN_THEMES}
+    for kind in ("module", "source"):
+        for path in sorted((universe / f"{kind}s").glob(f"*/{kind}.toml")):
+            held = tomllib.loads(path.read_text())
+            taken |= {n: f"{held['id']}, a {kind} of Universe" for n in (held["id"], held.get("name")) if isinstance(n, str)}
+    for path in sorted(entries.glob("*.toml")):
+        if path == but:
+            continue
+        try:
+            name = parse_entry(path.read_bytes()).get("name")
+        except (Bad, OSError):
+            name = None
+        taken |= {n: f"the listed {path.stem}" for n in (path.stem, name) if isinstance(n, str)}
+    return taken
+
+
+def name_warnings(row: dict, taken: dict[str, str]) -> list[str]:
+    """What in the entry's name or id could pass for another's, for the owner to judge."""
+    found = [f"{word!a} mixes letters of several alphabets" for word in mixed_words(row["name"])]
+    close: dict[str, str] = {}
+    for mine in (row["name"], row["id"]):
+        for name, whose in taken.items():
+            a, b = skeleton(mine), skeleton(name)
+            if a and a == b:
+                close[whose] = f"{mine!r} ({mine!a}) reads like {name!r}, {whose}"
+            elif min(len(a), len(b)) >= SHORTEST_NEAR and one_apart(a, b):
+                close.setdefault(whose, f"{mine!r} is one letter apart from {name!r}, {whose}")
+    return found + list(close.values())
 
 
 def removals(path: Path) -> list[dict]:
@@ -482,6 +551,9 @@ def review(args: argparse.Namespace, shipped: dict[str, str]) -> None:
             page.add(fenced([why(e)]))
             continue
         page.add(f"## ✅ {name}: passes the checks")
+        if alike := name_warnings(row, taken_names(args.universe, args.entries, path)):
+            page.add("> [!WARNING]\n> Its name could pass for another's:")
+            page.add(fenced([shown(a) for a in alike]))
         review_entry(page, relative, args, row, files)
     if args.summary:
         with args.summary.open("a") as f:

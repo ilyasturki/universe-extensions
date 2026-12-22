@@ -24,7 +24,7 @@ screenshot = "https://example.org/shot.png"
 
 Every text is one plain line: no markup, no line break. `name` is the one in your manifest, and no link in the archive leads outside it.
 
-Automatic checks run first, then the owner reads your files and accepts. To update, change `url` and `sha256`.
+Automatic checks run first, and point out a name that looks like another's. Then the owner reads your files and accepts. To update, change `url` and `sha256`.
 
 A broken entry leaves the index until fixed. To take one down, delete it and add it to `removed.toml`.
 

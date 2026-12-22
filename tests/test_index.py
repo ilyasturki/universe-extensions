@@ -327,6 +327,36 @@ class Index(unittest.TestCase):
         self.assertNotEqual(done.returncode, 0)
         self.assertIn("failed: neon.toml", done.stderr)
 
+    def test_a_pr_points_out_a_name_that_looks_like_another_s(self):
+        self.samples()
+        self.base()
+        named = {
+            "own-look": ("Shоp", ["several alphabets", "the listed shop"]),
+            "greek": ("ΝΟW Ρlaying", ["several alphabets", "the listed now-playing"]),
+            "steem": ("Steem", ["steam, a source of Universe"]),
+            "swapped": ("Now Palying", ["the listed now-playing"]),
+            "unlverse": ("Something Else", ["Universe itself"]),
+            "plain": ("Rétro Lumière", []),
+            "russian": ("Музыка", []),
+            "short": ("PS4", []),
+        }
+        for id, (name, _) in named.items():
+            held = MODULE.replace('"now-playing"', f'"{id}"').replace('"Now Playing"', f'"{name}"')
+            self.entry(id, "module", self.archive(f"{id}.tar.gz", tar_gz({"module.toml": held})), name=name)
+        done = self.check_pr()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        for id, (_, said) in named.items():
+            section = done.stdout.split(f"## ✅ {id}: ")[1].split("## ✅ ")[0]
+            self.assertEqual("could pass for another" in section, bool(said), section)
+            for what in said:
+                self.assertIn(what, section)
+
+    def test_a_pr_update_keeps_its_own_name(self):
+        self.samples()
+        self.base()
+        self.entry("shop", "source", self.archives["shop"], description="Sells games.")
+        self.assertNotIn("could pass for another", self.check_pr().stdout)
+
     def test_a_pr_update_shows_the_diff(self):
         def release(version: str, hook: str, extra: dict[str, str]):
             files = {"module.toml": MODULE.replace("1.2.0", version), "bin/hook": hook, "same": "unchanged line\n"} | extra
