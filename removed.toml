@@ -1,0 +1,5 @@
+# Extensions taken down, published as `removed` in index.json. Delete the entry in extensions/ too.
+#
+# [[removed]]
+# id = "now-playing"
+# reason = "It sent save files to a server."

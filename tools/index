@@ -1,16 +1,22 @@
 #!/usr/bin/env python3
-"""tools/index --universe DIR [--entries DIR] [--out FILE] [--allow-local]: checks every extensions/<id>.toml against
-its archive and writes the index Universe reads (docs/extensions.md, The index). Any failing entry fails the run."""
+"""tools/index --universe DIR [--out FILE]: writes the index Universe reads (docs/extensions.md, The index) from every
+extensions/<id>.toml that passes its checks, and reports the ones it leaves out.
+
+tools/index --universe DIR --pr BASE: checks only what changed since the git commit BASE, and writes the page a review reads."""
 
 from __future__ import annotations
 
 import argparse
+import difflib
 import hashlib
+import html
 import http.client
 import io
 import json
 import lzma
 import re
+import stat
+import subprocess
 import sys
 import tarfile
 import tomllib
@@ -19,113 +25,214 @@ import urllib.request
 import zipfile
 import zlib
 from pathlib import Path, PurePosixPath
+from typing import NamedTuple
 
 SCHEMA = 1
-KINDS = ("module", "source")
-FIELDS = ("id", "kind", "name", "description", "author", "license", "homepage", "url", "sha256")
+KINDS = ("module", "source", "theme")
+REQUIRED = ("id", "kind", "name", "description", "url", "sha256")
+OPTIONAL = ("author", "license", "homepage", "screenshot")
+# The api numbers Universe reads (crates/universe/src/extensions.rs, MIN_API to API).
+APIS = (2,)
+# universe-ui's own looks: no extension takes their ids.
+BUILTIN_THEMES = ("reprise", "universe", "switch2", "ps5", "steam", "wiiu", "ps3")
+THEME_ENTRY = "theme.qml"
 # Universe's own rule for an extension id (crates/universe/src/extensions.rs, valid_id).
 ID = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 SHA256 = re.compile(r"^[0-9a-fA-F]{64}$")
+MAX_ARCHIVE = 50_000_000
+MAX_UNPACKED = 500_000_000
+# GitHub drops a step summary over 1 MiB.
+MAX_PAGE = 900_000
 
 
 class Bad(Exception):
     pass
 
 
+class Member(NamedTuple):
+    type: str  # file, exec, dir, link or other
+    data: bytes = b""
+    target: str = ""
+
+
+Files = dict[tuple[str, ...], Member]
+
+
+def shown(text: str) -> str:
+    """Untrusted text made safe to print: no newline, control or bidirectional character survives."""
+    return "".join(c if c.isprintable() or c == "\t" else c.encode("unicode_escape").decode() for c in text)
+
+
 def shipped_ids(universe: Path) -> dict[str, str]:
-    """Every id a Universe checkout ships, module or source, with its kind."""
-    ids = {}
-    for kind in KINDS:
+    """Every id a Universe checkout ships or draws itself, with its kind."""
+    ids = dict.fromkeys(BUILTIN_THEMES, "theme")
+    for kind in ("module", "source"):
         root = universe / f"{kind}s"
         if not root.is_dir():
             raise SystemExit(f"{universe}: no {kind}s folder, not a Universe checkout")
-        for manifest in sorted(root.glob(f"*/{kind}.toml")):
-            ids[tomllib.loads(manifest.read_text())["id"]] = kind
+        for manifest_file in sorted(root.glob(f"*/{kind}.toml")):
+            ids[tomllib.loads(manifest_file.read_text())["id"]] = kind
     return ids
+
+
+def removals(path: Path) -> list[dict]:
+    """The [[removed]] tables of removed.toml. A broken file stops everything: publishing without it would lift removals."""
+    if not path.exists():
+        return []
+    try:
+        data = tomllib.loads(path.read_text())
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as e:
+        raise Bad(f"not TOML: {e}") from e
+    found = data.get("removed", [])
+    if set(data) - {"removed"} or not isinstance(found, list):
+        raise Bad("it holds [[removed]] tables and nothing else")
+    for r in found:
+        if not (isinstance(r, dict) and set(r) == {"id", "reason"} and all(isinstance(v, str) and v.strip() for v in r.values()) and ID.match(r["id"])):
+            raise Bad(f"each [[removed]] has an id and a reason, not {r!r}")
+    if len({r["id"] for r in found}) != len(found):
+        raise Bad("an id is removed twice")
+    return found
 
 
 def fetch(url: str) -> bytes:
     request = urllib.request.Request(url, headers={"User-Agent": "universe-extensions"})
     try:
         with urllib.request.urlopen(request, timeout=120) as r:
-            return r.read()
+            body = r.read(MAX_ARCHIVE + 1)
     except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as e:
         raise Bad(f"{url} could not be downloaded: {e}") from e
+    if len(body) > MAX_ARCHIVE:
+        raise Bad(f"{url} is over {MAX_ARCHIVE // 1_000_000} MB")
+    return body
 
 
-def members(body: bytes) -> dict[tuple[str, ...], bytes | None]:
-    """The archive's paths as parts, with a regular file's bytes; None for a folder or anything else."""
+def members(body: bytes) -> Files:
+    """The archive's paths as parts."""
+    total = 0
+    found: Files = {}
+
+    def grow(size: int):
+        nonlocal total
+        total += size
+        if total > MAX_UNPACKED:
+            raise Bad(f"the archive unpacks to over {MAX_UNPACKED // 1_000_000} MB")
+
+    def add(name: str, member: Member):
+        parts = PurePosixPath(name).parts
+        if ".." in parts or name.startswith("/"):
+            raise Bad(f"the archive holds a path leading outside it: {name}")
+        if parts:
+            found[parts] = member
+
     if body[:4] == b"PK\x03\x04":
         with zipfile.ZipFile(io.BytesIO(body)) as z:
-            return {PurePosixPath(i.filename).parts: None if i.is_dir() else z.read(i) for i in z.infolist()}
+            for i in z.infolist():
+                grow(i.file_size)
+                mode = i.external_attr >> 16
+                if i.is_dir():
+                    add(i.filename, Member("dir"))
+                elif stat.S_ISLNK(mode):
+                    add(i.filename, Member("link", target=z.read(i).decode(errors="replace")))
+                else:
+                    add(i.filename, Member("exec" if mode & 0o111 else "file", z.read(i)))
+        return found
     modes = {b"\x1f\x8b": "r:gz", b"\xfd7zXZ\x00": "r:xz"}
     mode = next((m for magic, m in modes.items() if body.startswith(magic)), "r:" if body[257:262] == b"ustar" else "")
     if not mode:
         raise Bad("the archive is not a tar (plain, gzip or xz) or a zip")
     with tarfile.open(fileobj=io.BytesIO(body), mode=mode) as t:
-        found = {}
-        for m in t.getmembers():
-            parts = tuple(p for p in PurePosixPath(m.name).parts if p != ".")
-            if parts:
-                found[parts] = t.extractfile(m).read() if m.isfile() else None
-        return found
+        for m in t:
+            grow(m.size)
+            if m.isfile():
+                add(m.name, Member("exec" if m.mode & 0o111 else "file", t.extractfile(m).read()))
+            elif m.isdir():
+                add(m.name, Member("dir"))
+            elif m.issym() or m.islnk():
+                add(m.name, Member("link", target=m.linkname))
+            else:
+                add(m.name, Member("other"))
+    return found
 
 
-def manifest(body: bytes) -> tuple[str, dict]:
-    """The kind and the manifest of the extension the archive holds, at its root or in its one folder."""
+def is_file(files: Files, *parts: str) -> bool:
+    return parts in files and files[parts].type in ("file", "exec")
+
+
+def kinds_at(files: Files) -> list[str]:
+    return [k for k in KINDS if is_file(files, f"{k}.toml")]
+
+
+def unpack(body: bytes) -> Files:
+    """The files of the extension the archive holds, from its root or from its one folder."""
     try:
         files = members(body)
     except (zipfile.BadZipFile, tarfile.TarError, EOFError, zlib.error, lzma.LZMAError, NotImplementedError, RuntimeError) as e:
         raise Bad(f"the archive does not unpack: {e}") from e
-
-    def kinds(root: tuple[str, ...]) -> list[str]:
-        return [k for k in KINDS if files.get((*root, f"{k}.toml")) is not None]
-
     top = {parts[0] for parts in files}
-    root = (*top,) if not kinds(()) and len(top) == 1 and any(len(p) > 1 for p in files) else ()
-    match kinds(root):
+    if not kinds_at(files) and len(top) == 1 and any(len(p) > 1 for p in files):
+        return {parts[1:]: m for parts, m in files.items() if len(parts) > 1}
+    return files
+
+
+def manifest(files: Files) -> tuple[str, dict]:
+    match kinds_at(files):
         case [kind]:
             try:
-                return kind, tomllib.loads(files[(*root, f"{kind}.toml")].decode())
+                return kind, tomllib.loads(files[(f"{kind}.toml",)].data.decode())
             except (UnicodeDecodeError, tomllib.TOMLDecodeError) as e:
                 raise Bad(f"its {kind}.toml does not parse: {e}") from e
         case []:
-            raise Bad("the archive holds no module.toml or source.toml, at its root or in its one folder")
+            raise Bad("the archive holds no module.toml, source.toml or theme.toml, at its root or in its one folder")
         case _:
-            raise Bad("the archive holds both a module.toml and a source.toml")
+            raise Bad("the archive holds more than one of module.toml, source.toml and theme.toml")
 
 
-def check(path: Path, shipped: dict[str, str], allow_local: bool) -> dict:
+def download(url: str, sha256: str) -> tuple[bytes, Files]:
+    body = fetch(url)
+    digest = hashlib.sha256(body).hexdigest()
+    if digest != sha256.lower():
+        raise Bad(f"{url} has sha256 {digest}, not the entry's {sha256}")
+    return body, unpack(body)
+
+
+def parse_entry(text: bytes) -> dict:
     try:
-        entry = tomllib.loads(path.read_text())
+        return tomllib.loads(text.decode())
     except (UnicodeDecodeError, tomllib.TOMLDecodeError) as e:
         raise Bad(f"not TOML: {e}") from e
-    problems = [f"{f} is missing or empty" for f in FIELDS if not isinstance(entry.get(f), str) or not entry[f].strip()]
-    problems += [f"{f} is not a field of an entry" for f in sorted(set(entry) - set(FIELDS))]
+
+
+def schemes(allow_local: bool) -> tuple[str, ...]:
+    return ("https://", "file://") if allow_local else ("https://",)
+
+
+def check(path: Path, shipped: dict[str, str], removed: list[dict], allow_local: bool) -> tuple[dict, Files]:
+    """The index's row for the entry at `path`, and its archive's files."""
+    entry = parse_entry(path.read_bytes())
+    fields = (*REQUIRED, *(f for f in OPTIONAL if f in entry))
+    problems = [f"{f} is missing or empty" for f in fields if not isinstance(entry.get(f), str) or not entry[f].strip()]
+    problems += [f"{f} is not a field of an entry" for f in sorted(set(entry) - {*REQUIRED, *OPTIONAL})]
     if problems:
         raise Bad("; ".join(problems))
-    schemes = ("https://", "file://") if allow_local else ("https://",)
     if not ID.match(entry["id"]):
         problems.append(f"id {entry['id']!r} is not lowercase letters, digits, - and _")
     if entry["id"] != path.stem:
         problems.append(f"id {entry['id']} differs from the file's name, {path.name}")
     if entry["kind"] not in KINDS:
-        problems.append(f"kind {entry['kind']!r} is not module or source")
-    if not entry["url"].startswith(schemes):
+        problems.append(f"kind {entry['kind']!r} is not module, source or theme")
+    if not entry["url"].startswith(schemes(allow_local)):
         problems.append(f"url {entry['url']} is not https://")
-    if not entry["homepage"].startswith("https://"):
-        problems.append(f"homepage {entry['homepage']} is not https://")
+    problems += [f"{f} {entry[f]} is not https://" for f in ("homepage", "screenshot") if f in entry and not entry[f].startswith("https://")]
     if not SHA256.match(entry["sha256"]):
         problems.append("sha256 is not 64 hex digits")
     if entry["id"] in shipped:
         problems.append(f"{entry['id']} ships with Universe as a {shipped[entry['id']]}")
+    if any(r["id"] == entry["id"] for r in removed):
+        problems.append(f"{entry['id']} is in removed.toml")
     if problems:
         raise Bad("; ".join(problems))
-    body = fetch(entry["url"])
-    sha256 = hashlib.sha256(body).hexdigest()
-    if sha256 != entry["sha256"].lower():
-        raise Bad(f"{entry['url']} has sha256 {sha256}, not the entry's {entry['sha256']}")
-    kind, held = manifest(body)
+    body, files = download(entry["url"], entry["sha256"])
+    kind, held = manifest(files)
     if kind != entry["kind"]:
         problems.append(f"the entry is a {entry['kind']}, the archive holds a {kind}")
     if held.get("id") != entry["id"]:
@@ -133,13 +240,17 @@ def check(path: Path, shipped: dict[str, str], allow_local: bool) -> dict:
     version, api = held.get("version"), held.get("api")
     if not isinstance(version, str) or not version.strip():
         problems.append(f"the archive's {kind}.toml has no version")
-    if type(api) is not int or api < 1:
+    if type(api) is not int:
         problems.append(f"the archive's {kind}.toml has no api number")
+    elif api not in APIS:
+        problems.append(f"the archive's {kind}.toml is for api {api}, Universe reads {', '.join(map(str, APIS))}")
     if kind == "source" and not (isinstance(held.get("exe"), str) and held["exe"].strip()):
         problems.append("the archive's source.toml names no exe")
+    if kind == "theme" and not is_file(files, THEME_ENTRY):
+        problems.append(f"the archive's theme has no {THEME_ENTRY}")
     if problems:
         raise Bad("; ".join(problems))
-    return {
+    row = {
         "id": entry["id"],
         "kind": kind,
         "name": entry["name"],
@@ -147,35 +258,216 @@ def check(path: Path, shipped: dict[str, str], allow_local: bool) -> dict:
         "description": entry["description"],
         "api": api,
         "url": entry["url"],
-        "sha256": sha256,
+        "sha256": entry["sha256"].lower(),
         "size": len(body),
-        "homepage": entry["homepage"],
     }
+    return row | {f: entry[f] for f in OPTIONAL if f in entry}, files
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=(__doc__ or "").split("\n", 1)[0])
-    parser.add_argument("--universe", type=Path, required=True, help="a Universe checkout: the ids its modules/ and sources/ ship are refused")
-    parser.add_argument("--entries", type=Path, default=Path("extensions"), help="the folder of <id>.toml entries")
-    parser.add_argument("--out", default="-", help="where to write index.json; - for stdout")
-    parser.add_argument("--allow-local", action="store_true", help="also take file:// archive URLs, for the tests")
-    args = parser.parse_args()
-    shipped = shipped_ids(args.universe)
-    listed, failed = [], []
+def why(error: Exception) -> str:
+    return shown(str(error) if isinstance(error, Bad) else f"{type(error).__name__}: {error}")
+
+
+def fenced(lines: list[str], language: str = "") -> str:
+    body = "\n".join(lines)
+    ticks = "`" * max(3, 1 + max(map(len, re.findall("`+", body)), default=0))
+    return f"{ticks}{language}\n{body}\n{ticks}"
+
+
+def publish(args: argparse.Namespace, shipped: dict[str, str]) -> None:
+    try:
+        removed = removals(args.removed)
+    except Bad as e:
+        raise SystemExit(f"{args.removed.name}: {why(e)}") from e
+    listed, skipped = [], []
     for path in sorted(args.entries.glob("*.toml")):
-        print(path.name, file=sys.stderr)
+        print(shown(path.name), file=sys.stderr)
         try:
-            listed.append(check(path, shipped, args.allow_local))
-        except Bad as e:
-            print(f"  {path.name}: {e}", file=sys.stderr)
-            failed.append(path.name)
-    if failed:
-        raise SystemExit(f"failed: {', '.join(failed)}")
-    text = json.dumps({"schema": SCHEMA, "extensions": listed}, indent=1) + "\n"
+            listed.append(check(path, shipped, removed, args.allow_local)[0])
+        except Exception as e:  # noqa: BLE001 - whatever one entry breaks, the others still publish
+            print(f"  skipped: {why(e)}", file=sys.stderr)
+            skipped.append(f"{shown(path.name)}: {why(e)}")
+    index = {"schema": SCHEMA, "extensions": listed} | ({"removed": removed} if removed else {})
+    text = json.dumps(index, indent=1) + "\n"
     if args.out == "-":
         sys.stdout.write(text)
     else:
         Path(args.out).write_text(text)
+    report = fenced(skipped) + "\n" if skipped else ""
+    if args.report:
+        args.report.write_text(report)
+    if args.summary:
+        with args.summary.open("a") as f:
+            f.write(f"# Index\n\n{len(listed)} published, {len(skipped)} skipped, {len(removed)} removed.\n\n{report}")
+
+
+class Page:
+    def __init__(self):
+        self.parts: list[str] = []
+        self.size = 0
+        self.left_out: list[str] = []
+
+    def add(self, block: str, label: str = ""):
+        """A `label` marks a block the page can do without, listed at the top when it no longer fits."""
+        size = len(block.encode()) + 2
+        if label and self.size + size > MAX_PAGE:
+            self.left_out.append(label)
+            return
+        self.parts.append(block)
+        self.size += size
+
+    def text(self) -> str:
+        warning = []
+        if self.left_out:
+            names = [f"- {html.escape(n)}" for n in self.left_out[:50]]
+            if len(self.left_out) > 50:
+                names.append(f"- and {len(self.left_out) - 50} more")
+            warning = ["> [!WARNING]\n> Too long for one page. NOT SHOWN, read these in the archive itself:", "\n".join(names)]
+        return "\n\n".join([*warning, *self.parts]) + "\n"
+
+
+def as_text(member: Member) -> list[str] | None:
+    if b"\0" in member.data:
+        return None
+    try:
+        return [shown(line.removesuffix("\r")) for line in member.data.decode().split("\n")]
+    except UnicodeDecodeError:
+        return None
+
+
+def describe(member: Member) -> str:
+    if member.type == "link":
+        return f"link to {shown(member.target)}"
+    if member.type == "other":
+        return "special file"
+    mark = "executable, " if member.type == "exec" else ""
+    binary = f", binary, sha256 {hashlib.sha256(member.data).hexdigest()}" if as_text(member) is None else ""
+    return f"{mark}{len(member.data)} bytes{binary}"
+
+
+def file_list(files: Files) -> str:
+    return fenced([f"{shown('/'.join(p))}  ({describe(m)})" for p, m in sorted(files.items()) if m.type != "dir"])
+
+
+def show_changes(page: Page, old: Files, new: Files):
+    """One block for each file that differs; against no `old`, every file in full."""
+    changed = 0
+    for parts in sorted(set(old) | set(new)):
+        before, after = old.get(parts), new.get(parts)
+        if before == after or (after or before).type == "dir":
+            continue
+        changed += 1
+        name = shown("/".join(parts))
+        status = "added" if before is None else "deleted" if after is None else "changed"
+        sides = [(label, m) for label, m in (("before", before), ("after", after)) if m is not None]
+        if any(m.type not in ("file", "exec") or as_text(m) is None for _, m in sides):
+            body = fenced([f"{label}: {describe(m)}" for label, m in sides])
+        else:
+            a = [] if before is None else as_text(before)
+            b = [] if after is None else as_text(after)
+            lines = list(difflib.unified_diff(a, b, "before", "after", lineterm=""))
+            if before is not None and after is not None and before.type != after.type:
+                lines.insert(0, f"mode: {before.type} -> {after.type}")
+            body = fenced(lines, "diff")
+        page.add(f"<details open><summary>{html.escape(name)} ({status})</summary>\n\n{body}\n\n</details>", name)
+    if not changed:
+        page.add("No file differs.")
+
+
+def git(*args: str) -> bytes:
+    return subprocess.run(["git", *args], capture_output=True, check=True).stdout
+
+
+def review_entry(page: Page, relative: str, args: argparse.Namespace, row: dict, files: Files):
+    page.add(f"{row['kind']} {shown(row['version'])}, {row['size']} bytes, sha256 {row['sha256']}")
+    page.add(fenced([shown(row["url"])]))
+    old: Files = {}
+    note = "New extension: every file in full"
+    if git("ls-tree", "--name-only", args.pr, "--", relative):
+        try:
+            previous = parse_entry(git("show", f"{args.pr}:./{relative}"))
+            url, sha256 = previous.get("url"), previous.get("sha256")
+            if not (isinstance(url, str) and url.startswith(schemes(args.allow_local)) and isinstance(sha256, str)):
+                raise Bad("its entry names no url and sha256")
+            old = download(url, sha256)[1]
+            note = "Changes since the listed version"
+            if kinds_at(old):
+                note += f" ({html.escape(shown(str(manifest(old)[1].get('version', '?'))))} → {html.escape(shown(row['version']))})"
+        except Bad as e:
+            note = f"The listed version cannot be compared ({html.escape(why(e))}): every file in full"
+    page.add("### Files")
+    page.add(file_list(files), f"{row['id']}: file list")
+    page.add(f"### {note}")
+    show_changes(page, old, files)
+
+
+def review(args: argparse.Namespace, shipped: dict[str, str]) -> None:
+    raw = git("diff", "--name-status", "--no-renames", "--relative", "-z", args.pr, "HEAD").decode(errors="surrogateescape").split("\0")
+    changes = dict(zip(raw[1::2], raw[::2], strict=False))
+    folder, removed_path = args.entries.as_posix(), args.removed.as_posix()
+    entries = {p: s for p, s in changes.items() if PurePosixPath(p).parent.as_posix() == folder and p.endswith(".toml")}
+    others = sorted(set(changes) - set(entries) - {removed_path})
+    page, failed, removed = Page(), [], []
+    page.add("# Extension check")
+    if others:
+        page.add("> [!WARNING]\n> Also changes files that are not entries:")
+        page.add(fenced([shown(p) for p in others]), "the other files changed")
+    try:
+        removed = removals(args.removed)
+        kept = [r["id"] for r in removed if (args.entries / f"{r['id']}.toml").exists()]
+        if kept:
+            raise Bad(f"removed but still listed, delete the entry: {', '.join(kept)}")
+    except Bad as e:
+        failed.append(removed_path)
+        page.add(f"## ❌ {removed_path}")
+        page.add(fenced([why(e)]))
+    else:
+        if removed_path in changes:
+            page.add(f"## {removed_path}")
+            page.add(fenced([shown(f"{r['id']}: {r['reason']}") for r in removed] or ["empty"]))
+    if not entries:
+        page.add("No entry changed.")
+    for relative, status in sorted(entries.items()):
+        path = Path(relative)
+        name = html.escape(shown(path.stem))
+        if status == "D":
+            page.add(f"## {name}: entry deleted")
+            continue
+        try:
+            row, files = check(path, shipped, removed, args.allow_local)
+        except Exception as e:  # noqa: BLE001 - reported on the page like any other refusal
+            failed.append(path.name)
+            page.add(f"## ❌ {name}: refused")
+            page.add(fenced([why(e)]))
+            continue
+        page.add(f"## ✅ {name}: passes the checks")
+        review_entry(page, relative, args, row, files)
+    if args.summary:
+        with args.summary.open("a") as f:
+            f.write(page.text())
+    else:
+        sys.stdout.write(page.text())
+    if failed:
+        raise SystemExit(f"failed: {', '.join(map(shown, failed))}")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n", 1)[0])
+    parser.add_argument("--universe", type=Path, required=True, help="a Universe checkout: the ids its modules/ and sources/ ship are refused")
+    parser.add_argument("--entries", type=Path, default=Path("extensions"), help="the folder of <id>.toml entries")
+    parser.add_argument("--removed", type=Path, help="the removals, by default removed.toml beside the entries' folder")
+    parser.add_argument("--out", default="-", help="where to write index.json; - for stdout")
+    parser.add_argument("--report", type=Path, help="write the skipped entries here, empty when none")
+    parser.add_argument("--summary", type=Path, help="append the run's page here")
+    parser.add_argument("--pr", metavar="BASE", help="check only what changed since this commit; needs a relative --entries")
+    parser.add_argument("--allow-local", action="store_true", help="also take file:// archive URLs, for the tests")
+    args = parser.parse_args()
+    args.removed = args.removed or args.entries.parent / "removed.toml"
+    shipped = shipped_ids(args.universe)
+    if args.pr:
+        review(args, shipped)
+    else:
+        publish(args, shipped)
 
 
 if __name__ == "__main__":
