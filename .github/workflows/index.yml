@@ -3,14 +3,54 @@ on:
   pull_request:
   push:
     branches: [main]
+  schedule:
+    - cron: "17 6 * * 1"
   workflow_dispatch:
 permissions:
-  contents: write
+  contents: read
 concurrency:
   group: index-${{ github.ref }}
 jobs:
-  index:
+  test:
     runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest discover -s tests
+
+  check:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Check out Universe's shipped modules and sources
+        uses: actions/checkout@v7
+        with:
+          repository: ilyasturki/universe
+          path: universe
+          persist-credentials: false
+          sparse-checkout: |
+            modules
+            sources
+      - name: Check the changed entries with the base branch's tool
+        run: |
+          git show HEAD^1:tools/index > "$RUNNER_TEMP/index-tool"
+          python3 -I "$RUNNER_TEMP/index-tool" --universe universe --pr HEAD^1 --summary "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    if: github.ref == 'refs/heads/main'
+    needs: test
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    permissions:
+      contents: write
+      issues: write
     steps:
       - uses: actions/checkout@v7
       - name: Check out Universe's shipped modules and sources
@@ -18,13 +58,12 @@ jobs:
         with:
           repository: ilyasturki/universe
           path: universe
+          persist-credentials: false
           sparse-checkout: |
             modules
             sources
-      - run: python3 -m unittest discover -s tests
-      - run: tools/index --universe universe --out "$RUNNER_TEMP/index.json"
+      - run: tools/index --universe universe --out "$RUNNER_TEMP/index.json" --report "$RUNNER_TEMP/broken.md" --summary "$GITHUB_STEP_SUMMARY"
       - name: Publish index.json to the index branch, created on the first run
-        if: github.event_name != 'pull_request'
         run: |
           if git fetch --quiet --depth 1 origin index; then
             git worktree add --quiet -B index "$RUNNER_TEMP/index" FETCH_HEAD
@@ -38,3 +77,21 @@ jobs:
           git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
             commit --quiet -m "index: $(git -C "$GITHUB_WORKSPACE" log -1 --format=%h)"
           git push --quiet origin index
+      - name: Keep one issue listing the broken entries
+        if: github.event_name != 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          title="Broken extension entries"
+          number=$(gh issue list --state open --author app/github-actions --limit 100 --json number,title \
+            --jq "map(select(.title == \"$title\")) | .[0].number // empty")
+          if [ -s "$RUNNER_TEMP/broken.md" ]; then
+            { echo "Left out of the index by the last run. Each comes back once it passes."; echo; cat "$RUNNER_TEMP/broken.md"; } > "$RUNNER_TEMP/issue.md"
+            if [ -n "$number" ]; then
+              gh issue edit "$number" --body-file "$RUNNER_TEMP/issue.md"
+            else
+              gh issue create --title "$title" --body-file "$RUNNER_TEMP/issue.md"
+            fi
+          elif [ -n "$number" ]; then
+            gh issue close "$number" --comment "Every entry passes."
+          fi
